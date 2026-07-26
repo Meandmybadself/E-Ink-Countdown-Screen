@@ -11,4 +11,5 @@ while :; do
 done
 
 echo "Found $PORT — starting monitor (Ctrl+C to exit)"
-exec pio device monitor --port "$PORT" --baud 115200
+# PlatformIO's own venv, not the pyenv shim — see upload.sh.
+exec ~/.platformio/penv/bin/pio device monitor --port "$PORT" --baud 115200

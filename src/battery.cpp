@@ -7,7 +7,13 @@ int batteryReadMillivolts() {
     digitalWrite(BATTERY_CTRL_PIN, HIGH);
     delay(10);
 
+    // Read once to attach the pin as an ADC channel. analogSetPinAttenuation()
+    // only reconfigures a channel that already exists — called first it logs
+    // "Pin is not configured as analog channel" and silently does nothing, so
+    // the attenuation below was previously never applied at all.
+    analogRead(BATTERY_ADC_PIN);
     analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_2_5db);
+
     // Average several reads to smooth noise.
     uint32_t sum = 0;
     const int samples = 16;

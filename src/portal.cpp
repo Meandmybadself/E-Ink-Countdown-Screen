@@ -1,6 +1,7 @@
 #include "portal.h"
 #include "config.h"
 #include "storage.h"
+#include "datecheck.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -41,7 +42,9 @@ button:active { background: #005ec4; }
   <input type="password" id="password" name="password" maxlength="64" placeholder="Your WiFi password">
 
   <label for="target_date">Target Date</label>
-  <input type="date" id="target_date" name="target_date" required>
+  <input type="date" id="target_date" name="target_date" required
+         min="2024-01-01" max="2199-12-31">
+  <div class="note">Must be a future date, with a four-digit year.</div>
 
   <label for="tz">Timezone</label>
   <select id="tz" name="tz">
@@ -120,6 +123,16 @@ static void handleSave() {
         return;
     }
 
+    // Reject a malformed or absurd date before spending 15s testing WiFi.
+    int targetYear, targetMonth, targetDay;
+    if (!parseTargetDate(targetDate, targetYear, targetMonth, targetDay)) {
+        Serial.printf("Rejected target date: \"%s\"\n", targetDate.c_str());
+        server.send(200, "text/html", errorPage(
+            "That date isn't valid. Please pick a real calendar date with a "
+            "four-digit year."));
+        return;
+    }
+
     Serial.printf("Testing WiFi: %s\n", ssid.c_str());
 
     // Switch to AP+STA to test credentials while keeping portal alive
@@ -168,6 +181,21 @@ static void handleSave() {
     char buf[32];
     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
     Serial.printf("NTP sync OK: %s\n", buf);
+
+    // Now that the real date is known, reject targets already in the past —
+    // they would display a permanent 0 with no indication anything is wrong.
+    int nowY = timeinfo.tm_year + 1900;
+    int nowM = timeinfo.tm_mon + 1;
+    int nowD = timeinfo.tm_mday;
+    if (targetYear  < nowY ||
+        (targetYear == nowY && (targetMonth  < nowM ||
+        (targetMonth == nowM && targetDay < nowD)))) {
+        Serial.printf("Rejected past target date: %s (today %04d-%02d-%02d)\n",
+                      targetDate.c_str(), nowY, nowM, nowD);
+        server.send(200, "text/html", errorPage(
+            "That date is in the past. Please pick a date in the future."));
+        return;
+    }
 
     // Save config
     storageSaveConfig(ssid, password, targetDate, tz);

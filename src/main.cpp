@@ -1,11 +1,14 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <time.h>
+#include <esp_sleep.h>
+#include <driver/rtc_io.h>
 #include "config.h"
 #include "storage.h"
 #include "portal.h"
 #include "display.h"
 #include "battery.h"
+#include "datecheck.h"
 
 RTC_DATA_ATTR int bootCount = 0;
 RTC_DATA_ATTR int daysRemaining = -1;   // -1 = needs initial sync
@@ -53,6 +56,15 @@ static bool syncTime(const char* tz) {
     return false;
 }
 
+// Is the system wallclock actually set? Only a deep-sleep wake preserves it —
+// RST, power-on, and reflash all leave it at the epoch, and every getLocalTime()
+// for the rest of that boot then fails. A 0ms timeout makes this a single
+// non-blocking probe (getLocalTime already rejects anything before 2016).
+static bool clockIsValid() {
+    struct tm timeinfo;
+    return getLocalTime(&timeinfo, 0);
+}
+
 // --- Date calculation ---
 
 static long dateToDays(int y, int m, int d) {
@@ -85,6 +97,14 @@ static void deepSleep(int seconds) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
+
+    // Also wake on the config button so a press acts immediately instead of
+    // waiting out the sleep interval. The button is active-low, so the internal
+    // pull-up has to be held through sleep or the pad floats and wakes at random.
+    rtc_gpio_pullup_en((gpio_num_t)RESET_BUTTON_PIN);
+    rtc_gpio_pulldown_dis((gpio_num_t)RESET_BUTTON_PIN);
+    esp_sleep_enable_ext1_wakeup(BIT64(RESET_BUTTON_PIN), ESP_EXT1_WAKEUP_ANY_LOW);
+
     esp_deep_sleep_start();
 }
 
@@ -108,6 +128,9 @@ void setup() {
     Serial.printf("\nBoot #%d | days=%d | sync=%d | retry=%d/%d\n",
                   bootCount, daysRemaining, daysSinceSync, isRetrying, retryCount);
 
+    // Must run before the first display call — see displayInit().
+    displayInit();
+
     int batteryMv = batteryReadMillivolts();
     int batteryPercent = -1;
     if (batteryMv > 0) {
@@ -117,10 +140,20 @@ void setup() {
     }
     Serial.printf("Battery: %d%% (%d mV)\n", batteryPercent, batteryMv);
 
-    // Check for reset button hold
+    // The pad was held by rtc_gpio during sleep; release it so the normal GPIO
+    // driver can read the button again.
+    rtc_gpio_deinit((gpio_num_t)RESET_BUTTON_PIN);
+
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1) {
+        Serial.println("Woken by button press");
+    }
+
+    // Config-clear button (GPIO 21). Hold 3s to wipe config and drop into setup
+    // mode; a short press just falls through to a normal refresh, which is a
+    // handy "update now" without waiting out the sleep interval.
     pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
     if (digitalRead(RESET_BUTTON_PIN) == LOW) {
-        Serial.print("Reset button pressed, hold for 3s...");
+        Serial.print("Button held, keep holding 3s to clear config...");
         unsigned long start = millis();
         while (digitalRead(RESET_BUTTON_PIN) == LOW) {
             if (millis() - start >= RESET_HOLD_MS) {
@@ -131,7 +164,7 @@ void setup() {
             delay(50);
         }
         if (millis() - start < RESET_HOLD_MS) {
-            Serial.println(" released early, normal boot.");
+            Serial.println(" released early, refreshing.");
         }
     }
 
@@ -155,21 +188,82 @@ void setup() {
         return;
     }
 
+    // Validate before use. A bad stored date (e.g. "0006-10-04" from a mistyped
+    // year) would otherwise count down to the year 6 and show 0 days forever,
+    // with no way out but a reflash. Treat it as unconfigured instead.
     int targetYear, targetMonth, targetDay;
-    sscanf(targetDate.c_str(), "%d-%d-%d", &targetYear, &targetMonth, &targetDay);
+    if (!parseTargetDate(targetDate, targetYear, targetMonth, targetDay)) {
+        Serial.printf("Stored target date invalid (\"%s\") — setup mode\n", targetDate.c_str());
+        storageClear();
+        inSetupMode = true;
+        displayShowSetupMode();
+        portalStart();
+        return;
+    }
 
-    // After power loss, RTC is cleared — try NVS backup
+    // The TZ env var lives in RAM and is lost across deep sleep, while the RTC
+    // clock survives. Re-apply it every boot or localtime_r() quietly falls back
+    // to UTC on wake paths that skip the NTP sync, shifting the day boundary.
+    setenv("TZ", tz.c_str(), 1);
+    tzset();
+
+    // Last known count, for the boot log and as a diagnostic. Never trusted as
+    // the displayed value — everything below derives the count from the clock.
     if (daysRemaining < 0) {
         daysRemaining = storageLoadDays();
         Serial.printf("Loaded days from NVS: %d\n", daysRemaining);
     }
 
-    // --- Charging wake: recompute day count from wallclock, don't use wake counter ---
-    // No VBUS pin on this board, so we infer USB via voltage: only an active
-    // charger holds a Li-ion at/above BATTERY_CHARGING_MV. The RTC clock survives
-    // deep sleep, so calculateDaysRemaining() stays correct across short wakes.
-    // We also resync via NTP once per ~24h of charging to bound RTC drift.
-    if (batteryMv > BATTERY_CHARGING_MV && daysRemaining >= 0 && !isRetrying) {
+    // --- Establish the wallclock before anything reads it ---
+    // This is what makes a plain RST recover. A hard reset clears RTC memory
+    // and the RTC timer, so the clock is unset and every date calculation for
+    // the rest of the boot would fail. Sync first rather than falling through
+    // to a guessed count.
+    if (!clockIsValid()) {
+        Serial.printf("Clock unset — NTP sync required (attempt %d/%d)\n",
+                      retryCount + 1, MAX_RETRIES);
+        if (trySync(ssid.c_str(), password.c_str(), tz.c_str())) {
+            isRetrying = false;
+            retryCount = 0;
+            daysSinceSync = 1;
+            Serial.println("Clock established");
+        } else {
+            // No clock means no trustworthy count. Leave NVS and the panel
+            // exactly as they are rather than showing a fabricated number.
+            retryCount++;
+            isRetrying = true;
+            int backoff = RETRY_SLEEP_SEC;
+            if (retryCount >= MAX_RETRIES) {
+                retryCount = 0;
+                backoff = SLEEP_DURATION_SEC;
+                Serial.println("Max retries — backing off to daily");
+            }
+            Serial.printf("Sync failed — stored count and display untouched, sleep %ds\n", backoff);
+            deepSleep(backoff);
+            return;
+        }
+    }
+
+    // --- Clock is valid from here: always derive the count from wallclock ---
+    int computed = calculateDaysRemaining(targetYear, targetMonth, targetDay);
+    if (computed < 0) {
+        // Unreachable in practice — the clock was just validated. Bail out
+        // without mutating stored state rather than guessing.
+        Serial.println("Unexpected clock read failure — sleeping");
+        deepSleep(SLEEP_DURATION_SEC);
+        return;
+    }
+    daysRemaining = computed;
+    storageSaveDays(daysRemaining);
+
+    // --- Charging wake: fast refresh cadence while on USB ---
+    // There is no VBUS pin, but the USB-Serial-JTAG peripheral knows whether a
+    // host is talking to us (SOF-based, not an ISR). That is far more reliable
+    // than the voltage guess below, which misses a charging pack sitting at
+    // 4.06 V. Keep the voltage test as a fallback for dumb chargers, which
+    // supply power but never send SOF packets.
+    bool usbPlugged = Serial.isPlugged();
+    if (usbPlugged || batteryMv > BATTERY_CHARGING_MV) {
         chargingWakes++;
 
         if (chargingWakes % CHARGING_SYNC_WAKES == 0) {
@@ -179,14 +273,8 @@ void setup() {
             }
         }
 
-        int computed = calculateDaysRemaining(targetYear, targetMonth, targetDay);
-        if (computed >= 0) {
-            daysRemaining = computed;
-            storageSaveDays(daysRemaining);
-        }
-
-        Serial.printf("Charging (%d mV, wake %u) — sleep %ds\n",
-                      batteryMv, chargingWakes, CHARGING_POLL_SEC);
+        Serial.printf("On USB (%d mV, usb=%d, wake %u) — %d days, sleep %ds\n",
+                      batteryMv, usbPlugged, chargingWakes, daysRemaining, CHARGING_POLL_SEC);
         displayShowCountdown(daysRemaining, targetYear, targetMonth, targetDay, false, batteryPercent);
         deepSleep(CHARGING_POLL_SEC);
         return;
@@ -195,94 +283,32 @@ void setup() {
     // Reset charging counter when we leave charging mode.
     chargingWakes = 0;
 
-    // --- Retry wake: just try to sync, don't decrement ---
-    if (isRetrying) {
-        Serial.println("Retry wake — attempting sync");
-        if (trySync(ssid.c_str(), password.c_str(), tz.c_str())) {
-            // Sync succeeded — recalculate from real time
-            int days = calculateDaysRemaining(targetYear, targetMonth, targetDay);
-            if (days >= 0) daysRemaining = days;
-            isRetrying = false;
-            retryCount = 0;
-            daysSinceSync = 1;
-            storageSaveDays(daysRemaining);
-            displayShowCountdown(daysRemaining, targetYear, targetMonth, targetDay, false, batteryPercent);
-            Serial.println("Sync recovered!");
-        } else {
-            retryCount++;
-            Serial.printf("Retry %d/%d failed\n", retryCount, MAX_RETRIES);
-            if (retryCount >= MAX_RETRIES) {
-                // Give up retrying, resume daily schedule
-                isRetrying = false;
-                retryCount = 0;
-                daysSinceSync++;
-                Serial.println("Max retries — resuming daily mode");
-                deepSleep(SLEEP_DURATION_SEC);
-                return;
-            }
-            // Don't touch display, sleep 4h and try again
-            deepSleep(RETRY_SLEEP_SEC);
-            return;
-        }
-        deepSleep(SLEEP_DURATION_SEC);
-        return;
-    }
-
-    // --- First boot ever: need initial sync to establish baseline ---
-    if (daysRemaining < 0) {
-        Serial.println("No baseline — must sync");
-        if (trySync(ssid.c_str(), password.c_str(), tz.c_str())) {
-            daysRemaining = calculateDaysRemaining(targetYear, targetMonth, targetDay);
-            if (daysRemaining < 0) daysRemaining = 0;
-            daysSinceSync = 1;
-            storageSaveDays(daysRemaining);
-            displayShowCountdown(daysRemaining, targetYear, targetMonth, targetDay, false, batteryPercent);
-            deepSleep(SLEEP_DURATION_SEC);
-        } else {
-            // Can't establish baseline — retry in 4h
-            // Don't touch the display, just sleep and retry
-            Serial.println("Initial sync failed — retry in 4h");
-            isRetrying = true;
-            retryCount = 1;
-            deepSleep(RETRY_SLEEP_SEC);
-        }
-        return;
-    }
-
     // --- Normal daily wake ---
-    // Prefer wallclock (RTC survives deep sleep after initial NTP sync).
-    // Fall back to decrement only if the clock was wiped (e.g., after power loss).
-    int computed = calculateDaysRemaining(targetYear, targetMonth, targetDay);
-    if (computed >= 0) {
-        daysRemaining = computed;
-    } else {
-        daysRemaining--;
-        if (daysRemaining < 0) daysRemaining = 0;
-    }
-    daysSinceSync++;
     Serial.printf("Daily update: %d days remaining\n", daysRemaining);
 
-    bool needsSync = (daysSinceSync >= SYNC_INTERVAL_DAYS);
+    // Periodic resync bounds RTC drift. The clock is already valid, so a
+    // failure here is not fatal — the count computed above still stands.
     bool syncFailed = false;
+    daysSinceSync++;
 
-    if (needsSync) {
-        Serial.println("Weekly sync due");
+    if (daysSinceSync >= SYNC_INTERVAL_DAYS) {
+        Serial.println("Periodic sync due");
         if (trySync(ssid.c_str(), password.c_str(), tz.c_str())) {
-            int days = calculateDaysRemaining(targetYear, targetMonth, targetDay);
-            if (days >= 0) daysRemaining = days;
+            int corrected = calculateDaysRemaining(targetYear, targetMonth, targetDay);
+            if (corrected >= 0 && corrected != daysRemaining) {
+                daysRemaining = corrected;
+                storageSaveDays(daysRemaining);
+                Serial.printf("Sync corrected to %d days\n", daysRemaining);
+            }
             daysSinceSync = 1;
-            Serial.printf("Sync corrected to %d days\n", daysRemaining);
         } else {
             syncFailed = true;
-            isRetrying = true;
-            retryCount = 0;
-            Serial.println("Sync failed — entering retry mode");
+            Serial.println("Periodic sync failed — clock still valid, retry next wake");
         }
     }
 
-    storageSaveDays(daysRemaining);
     displayShowCountdown(daysRemaining, targetYear, targetMonth, targetDay, syncFailed, batteryPercent);
-    deepSleep(syncFailed ? RETRY_SLEEP_SEC : SLEEP_DURATION_SEC);
+    deepSleep(SLEEP_DURATION_SEC);
 }
 
 void loop() {

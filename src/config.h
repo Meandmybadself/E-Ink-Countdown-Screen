@@ -25,9 +25,20 @@
 // NTP sync interval in days
 #define SYNC_INTERVAL_DAYS 7
 
-// Reset button (hold on boot to enter setup mode)
-#define RESET_BUTTON_PIN   0      // GPIO 0 (Button 1)
-#define RESET_HOLD_MS      3000   // Hold 3 seconds to reset
+// Accepted range for the configured target date. Anything outside this is a
+// typo (a bare "6" in a year field yields 0006), not a date worth counting to.
+#define TARGET_YEAR_MIN    2024
+#define TARGET_YEAR_MAX    2199
+
+// Config-clear button — GPIO 21 (Button 2), NOT GPIO 0 (Button 1).
+// Holding GPIO 0 across a reset drops the ESP32-S3 into ROM download mode, so a
+// handler on that pin can never run. GPIO 21 is RTC-capable, which also lets it
+// wake the board from deep sleep: one press acts immediately, no RST needed.
+#define RESET_BUTTON_PIN   21
+#define RESET_HOLD_MS      3000   // Hold 3 seconds to clear config
+
+// E-ink panel hardware reset line (see docs/BOARD.md pin map)
+#define DISPLAY_RST_PIN    3
 
 // Battery sense (Heltec Vision Master E213)
 #define BATTERY_ADC_PIN    7      // GPIO 7 — ADC1_CH6 tied to VBAT divider
