@@ -4,8 +4,12 @@ set -e
 BUILD_DIR=".pio/build/vision-master-e213"
 POLL_INTERVAL=0.05
 
+# Prefer PlatformIO's bundled install; other installs may have mismatched Python packages.
+PIO="$HOME/.platformio/penv/bin/pio"
+[ -x "$PIO" ] || PIO=pio
+
 echo "Building..."
-pio run
+"$PIO" run
 
 # Snapshot existing ports so we can detect the device as it appears.
 before_ports=$(ls /dev/cu.usbmodem* 2>/dev/null || true)

@@ -1,14 +1,15 @@
 #include "portal.h"
 #include "config.h"
 #include "storage.h"
+#include "clock.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
-#include <time.h>
 
 static WebServer server(80);
 static DNSServer dnsServer;
+static bool setupComplete = false;
 
 static const char FORM_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -43,26 +44,18 @@ button:active { background: #005ec4; }
   <label for="target_date">Target Date</label>
   <input type="date" id="target_date" name="target_date" required>
 
-  <label for="tz">Timezone</label>
-  <select id="tz" name="tz">
-    <option value="EST5EDT,M3.2.0,M11.1.0">Eastern (US)</option>
-    <option value="CST6CDT,M3.2.0,M11.1.0">Central (US)</option>
-    <option value="MST7MDT,M3.2.0,M11.1.0">Mountain (US)</option>
-    <option value="PST8PDT,M3.2.0,M11.1.0">Pacific (US)</option>
-    <option value="MST7">Arizona (no DST)</option>
-    <option value="AKST9AKDT,M3.2.0,M11.1.0">Alaska</option>
-    <option value="HST10">Hawaii</option>
-    <option value="GMT0BST,M3.5.0/1,M10.5.0">UK</option>
-    <option value="CET-1CEST,M3.5.0,M10.5.0/3">Central Europe</option>
-    <option value="EET-2EEST,M3.5.0/3,M10.5.0/4">Eastern Europe</option>
-    <option value="JST-9">Japan</option>
-    <option value="AEST-10AEDT,M10.1.0,M4.1.0/3">Australia Eastern</option>
-    <option value="UTC0">UTC</option>
-  </select>
+  <p class="note">Timezone is detected automatically.</p>
+  <input type="hidden" id="browser_tz" name="browser_tz">
 
   <button type="submit">Save &amp; Connect</button>
 </form>
 </div>
+<script>
+// Fallback for when the device can't look up its own timezone.
+try {
+  document.getElementById('browser_tz').value = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+} catch (e) {}
+</script>
 </body>
 </html>
 )rawliteral";
@@ -83,7 +76,7 @@ h1 { color: #34c759; margin-bottom: 12px; }
 <body>
 <div class="card">
 <h1>Success!</h1>
-<p>Configuration saved. The device will now reboot and start counting down.</p>
+<p>Configuration saved. The device will now update its screen and start counting down.</p>
 <p style="margin-top:12px;color:#888;">You can disconnect from the Countdown WiFi network.</p>
 </div>
 </body>
@@ -113,9 +106,9 @@ static void handleSave() {
     String ssid       = server.arg("ssid");
     String password   = server.arg("password");
     String targetDate = server.arg("target_date");
-    String tz         = server.arg("tz");
+    String browserTz  = server.arg("browser_tz");
 
-    if (ssid.length() == 0 || targetDate.length() == 0 || tz.length() == 0) {
+    if (ssid.length() == 0 || targetDate.length() == 0) {
         server.send(400, "text/html", errorPage("Please fill in all required fields."));
         return;
     }
@@ -139,19 +132,11 @@ static void handleSave() {
     }
     Serial.println("WiFi test OK");
 
-    // Stop DNS server so NTP can resolve pool.ntp.org via the real network
+    // Stop DNS server so lookups resolve via the real network
     dnsServer.stop();
 
-    // Test NTP sync
-    configTzTime(tz.c_str(), NTP_SERVER);
-    struct tm timeinfo;
-    bool synced = false;
-    for (int i = 0; i < 20; i++) {
-        if (getLocalTime(&timeinfo, 1000)) {
-            synced = true;
-            break;
-        }
-    }
+    String tz;
+    bool synced = clockSyncFromNetwork(browserTz, tz);
 
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);
@@ -160,23 +145,18 @@ static void handleSave() {
     dnsServer.start(53, "*", WiFi.softAPIP());
 
     if (!synced) {
-        Serial.println("NTP sync FAILED during setup");
-        server.send(200, "text/html", errorPage("WiFi connected but time sync failed. Please try again."));
+        server.send(200, "text/html", errorPage("WiFi connected but the time or timezone could not be determined. Please try again."));
         return;
     }
-
-    char buf[32];
-    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
-    Serial.printf("NTP sync OK: %s\n", buf);
 
     // Save config
     storageSaveConfig(ssid, password, targetDate, tz);
     Serial.println("Config saved to NVS");
 
-    // Send success page, then reboot
+    // Give the browser time to receive the page before the AP goes away
     server.send(200, "text/html", SUCCESS_HTML);
     delay(3000);
-    ESP.restart();
+    setupComplete = true;
 }
 
 static void handleNotFound() {
@@ -209,4 +189,15 @@ void portalStart() {
 void portalLoop() {
     dnsServer.processNextRequest();
     server.handleClient();
+}
+
+bool portalIsComplete() {
+    return setupComplete;
+}
+
+void portalStop() {
+    server.stop();
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_OFF);
 }

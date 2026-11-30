@@ -17,13 +17,15 @@
 // WiFi connection timeout in milliseconds
 #define WIFI_TIMEOUT_MS 15000
 
-// Deep sleep duration in seconds
-#define SLEEP_DURATION_SEC 86400   // 24 hours (normal)
-#define RETRY_SLEEP_SEC    14400   // 4 hours (sync retry)
-#define MAX_RETRIES        6       // max retries before giving up (6 * 4h = 24h)
+// Timezone lookup by public IP; responds with an IANA name as plain text
+#define TZ_LOOKUP_URL "http://ip-api.com/line/?fields=timezone"
+#define HTTP_TIMEOUT_MS 5000
+#define NTP_TIMEOUT_MS  15000
 
-// NTP sync interval in days
-#define SYNC_INTERVAL_DAYS 7
+// Sleep scheduling
+#define MIDNIGHT_MARGIN_SEC  30      // aim just past midnight
+#define EARLY_WAKE_GRACE_SEC 300     // a timer wake this close to midnight counts as the new day
+#define RETRY_SLEEP_SEC      14400   // 4 hours; only used if the clock is lost and sync fails
 
 // Reset button (hold on boot to enter setup mode)
 #define RESET_BUTTON_PIN   0      // GPIO 0 (Button 1)
@@ -35,9 +37,3 @@
 #define BATTERY_MULTIPLIER 5.047f // 4.9 * 1.03 — divider + calibration factor
 #define BATTERY_FULL_MV    4200   // 4.20 V full
 #define BATTERY_EMPTY_MV   3300   // 3.30 V empty (cutoff)
-
-// Charging detection — no VBUS pin on this board, so we infer from voltage.
-// A resting full Li-ion sits ~4.15 V; only an active charger holds it at/above 4.20 V.
-#define BATTERY_CHARGING_MV      4200
-#define CHARGING_POLL_SEC        60     // refresh cadence while charging
-#define CHARGING_SYNC_WAKES      1440   // resync NTP once per ~24h while charging

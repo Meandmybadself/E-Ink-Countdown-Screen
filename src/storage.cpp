@@ -37,15 +37,8 @@ void storageClear() {
     prefs.end();
 }
 
-void storageSaveDays(int days) {
+void storageSaveTimezone(const String &tz) {
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putInt("days_left", days);
+    prefs.putString(NVS_KEY_TZ, tz);
     prefs.end();
-}
-
-int storageLoadDays() {
-    prefs.begin(NVS_NAMESPACE, true);
-    int val = prefs.getInt("days_left", -1);
-    prefs.end();
-    return val;
 }

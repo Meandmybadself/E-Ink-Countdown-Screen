@@ -19,7 +19,7 @@ static void drawBatteryPercent(int percent) {
     display.print(buf);
 }
 
-void displayShowCountdown(int days, int targetYear, int targetMonth, int targetDay, bool syncIndicator, int batteryPercent) {
+void displayShowCountdown(int days, int targetYear, int targetMonth, int targetDay, int batteryPercent) {
     display.setRotation(USB_LEFT);
     display.clear();
     display.setTextColor(BLACK);
@@ -45,11 +45,6 @@ void displayShowCountdown(int days, int targetYear, int targetMonth, int targetD
     // Battery percent, top-right
     if (batteryPercent >= 0) {
         drawBatteryPercent(batteryPercent);
-    }
-
-    // Tiny sync indicator dot in bottom-right corner
-    if (syncIndicator) {
-        display.fillRect(display.width() - 6, display.height() - 6, 4, 4, BLACK);
     }
 
     display.update();
